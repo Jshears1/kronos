@@ -7,6 +7,9 @@ Usage:
     # Backtest on a CSV
     python backtest.py --csv data.csv
 
+    # Backtest on exchange data (cached under data/), with costs
+    python backtest.py --symbol BTC/USDT --timeframe 4h --start 2025-09-01 --forecast 6 --step 6 --fee-bps 10 --slippage-bps 5
+
     # Control parameters
     python backtest.py --demo --lookback 400 --forecast 24 --step 24 --capital 10000
 """
@@ -18,6 +21,7 @@ from datetime import datetime
 
 sys.path.insert(0, ".")
 from model import Kronos, KronosTokenizer, KronosPredictor
+from market_data import fetch_ohlcv, load_csv, infer_freq, get_signal
 
 
 def generate_demo_data(n_bars=1200):
@@ -46,52 +50,22 @@ def generate_demo_data(n_bars=1200):
     })
 
 
-def load_csv(path):
-    """Load OHLCV data from CSV."""
-    df = pd.read_csv(path)
-    ts_col = None
-    for col in ["timestamps", "timestamp", "date", "datetime", "time"]:
-        if col in df.columns:
-            ts_col = col
-            break
-    if ts_col is None:
-        print("CSV must have a timestamps/date/datetime column.")
-        sys.exit(1)
-    df["timestamps"] = pd.to_datetime(df[ts_col])
-    for col in ["open", "high", "low", "close"]:
-        if col not in df.columns:
-            print(f"CSV missing required column: {col}")
-            sys.exit(1)
-    if "volume" not in df.columns:
-        df["volume"] = 0.0
-    if "amount" not in df.columns:
-        df["amount"] = df["volume"] * df["close"]
-    return df[["timestamps", "open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
 
 
-def infer_freq(df):
-    """Infer candle frequency from timestamps."""
-    if len(df) < 2:
-        return "1h"
-    delta = df["timestamps"].iloc[1] - df["timestamps"].iloc[0]
-    seconds = int(delta.total_seconds())
-    freq_map = {60: "1min", 300: "5min", 900: "15min", 3600: "1h", 14400: "4h", 86400: "1D"}
-    return freq_map.get(seconds, f"{seconds}s")
 
 
-def get_signal(current_price, pred_df, threshold=0.5):
-    """Return signal and predicted price change %."""
-    avg_pred = pred_df["close"].mean()
-    pct = (avg_pred - current_price) / current_price * 100
-    if pct > threshold:
-        return "BUY", pct
-    elif pct < -threshold:
-        return "SELL", pct
-    return "HOLD", pct
 
 
-def run_backtest(df, predictor, lookback, forecast, step, capital, threshold, samples, verbose):
-    """Walk forward through data, predict, trade, and track results."""
+def trade_pnl_pct(entry_price, exit_price, cost_pct=0.0):
+    """Net % P&L of a long round trip. cost_pct = fee + slippage per side, in %.
+    Entry fills cost_pct worse than entry_price, exit fills cost_pct worse than exit_price."""
+    c = cost_pct / 100.0
+    return ((exit_price * (1 - c)) / (entry_price * (1 + c)) - 1) * 100
+
+
+def run_backtest(df, predictor, lookback, forecast, step, capital, threshold, samples, verbose, cost_pct=0.0):
+    """Walk forward through data, predict, trade, and track results.
+    cost_pct is fee + slippage per side, in % (e.g. 0.15 = 10 bps fee + 5 bps slippage)."""
     freq = infer_freq(df)
     n = len(df)
     max_start = n - forecast
@@ -150,7 +124,7 @@ def run_backtest(df, predictor, lookback, forecast, step, capital, threshold, sa
 
         elif signal == "SELL" and position is not None:
             exit_price = current_price
-            pnl_pct = (exit_price - position["entry_price"]) / position["entry_price"] * 100
+            pnl_pct = trade_pnl_pct(position["entry_price"], exit_price, cost_pct)
             pnl_dollar = cash * (pnl_pct / 100)
             cash += pnl_dollar
             trades.append({
@@ -175,7 +149,7 @@ def run_backtest(df, predictor, lookback, forecast, step, capital, threshold, sa
     # Close any open position at the end
     if position is not None:
         exit_price = df["close"].iloc[min(i, n - 1)]
-        pnl_pct = (exit_price - position["entry_price"]) / position["entry_price"] * 100
+        pnl_pct = trade_pnl_pct(position["entry_price"], exit_price, cost_pct)
         pnl_dollar = cash * (pnl_pct / 100)
         cash += pnl_dollar
         trades.append({
@@ -193,12 +167,12 @@ def run_backtest(df, predictor, lookback, forecast, step, capital, threshold, sa
     return trades, equity_curve, cash, total_steps
 
 
-def compute_metrics(trades, equity_curve, initial_capital, final_capital, df, lookback):
+def compute_metrics(trades, equity_curve, initial_capital, final_capital, df, lookback, cost_pct=0.0):
     """Compute and return performance metrics."""
-    # Buy & hold benchmark
+    # Buy & hold benchmark, paying the same costs on one round trip
     start_price = df["close"].iloc[lookback]
     end_price = df["close"].iloc[-1]
-    bnh_return = (end_price - start_price) / start_price * 100
+    bnh_return = trade_pnl_pct(start_price, end_price, cost_pct)
 
     total_return = (final_capital - initial_capital) / initial_capital * 100
 
@@ -296,12 +270,20 @@ def main():
     parser.add_argument("--samples", type=int, default=1, help="Forecast samples per step")
     parser.add_argument("--model", default="NeoQuasar/Kronos-small", help="HuggingFace model")
     parser.add_argument("--bars", type=int, default=800, help="Total bars of demo data to generate")
+    parser.add_argument("--symbol", help="Fetch this pair from an exchange (e.g. BTC/USDT), cached under data/")
+    parser.add_argument("--timeframe", default="4h", help="Candle timeframe when fetching")
+    parser.add_argument("--start", help="Fetch start date (UTC), e.g. 2024-01-01")
+    parser.add_argument("--end", help="Fetch end date (UTC), default now")
+    parser.add_argument("--exchange", help="Force an exchange (binance, bitstamp, bitfinex, kraken)")
+    parser.add_argument("--fee-bps", type=float, default=10, help="Fee per side in bps (default 10 = 0.10%%)")
+    parser.add_argument("--slippage-bps", type=float, default=5, help="Slippage per side in bps (default 5)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each trade")
     args = parser.parse_args()
 
-    if not args.csv and not args.demo:
-        print("Specify --csv <file> or --demo")
+    if not args.csv and not args.demo and not args.symbol:
+        print("Specify --csv <file>, --symbol <pair>, or --demo")
         sys.exit(1)
+    cost_pct = (args.fee_bps + args.slippage_bps) / 100
 
     print("Loading Kronos model...")
     tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
@@ -312,9 +294,12 @@ def main():
     if args.demo:
         print(f"Generating {args.bars} bars of synthetic data...")
         df = generate_demo_data(args.bars)
-    else:
+    elif args.csv:
         print(f"Loading {args.csv}...")
         df = load_csv(args.csv)
+    else:
+        df = fetch_ohlcv(args.symbol, args.timeframe, start=args.start, end=args.end,
+                         limit=None if args.start else args.bars, exchange_id=args.exchange)
 
     n = len(df)
     test_bars = n - args.lookback
@@ -322,14 +307,15 @@ def main():
     print(f"Lookback: {args.lookback}, Forecast: {args.forecast}, Step: {args.step}")
     print(f"Test window: {test_bars} bars (~{test_bars // args.step} predictions)")
     print(f"Threshold: {args.threshold}%, Samples: {args.samples}")
+    print(f"Costs per side: {args.fee_bps} bps fee + {args.slippage_bps} bps slippage")
     print()
 
     trades, equity_curve, final_capital, total_steps = run_backtest(
         df, predictor, args.lookback, args.forecast, args.step,
-        args.capital, args.threshold, args.samples, args.verbose,
+        args.capital, args.threshold, args.samples, args.verbose, cost_pct,
     )
 
-    metrics = compute_metrics(trades, equity_curve, args.capital, final_capital, df, args.lookback)
+    metrics = compute_metrics(trades, equity_curve, args.capital, final_capital, df, args.lookback, cost_pct)
     print_results(metrics, args.capital, final_capital, total_steps)
 
     if trades:

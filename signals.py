@@ -18,86 +18,13 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, ".")
 from model import Kronos, KronosTokenizer, KronosPredictor
+from market_data import fetch_ohlcv, load_csv, generate_demo_data, infer_freq
 
 
-def fetch_ohlcv(symbol="BTC/USDT", timeframe="1h", limit=500):
-    """Fetch OHLCV data via ccxt with automatic exchange fallback for US users."""
-    try:
-        import ccxt
-    except ImportError:
-        print("ccxt not installed. Run: pip install ccxt")
-        sys.exit(1)
-
-    for eid in ["kraken", "kucoin", "binanceus", "binance", "coinbasepro"]:
-        try:
-            ex_class = getattr(ccxt, eid, None)
-            if ex_class is None:
-                continue
-            exchange = ex_class({"enableRateLimit": True})
-            bars = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-            if bars:
-                print(f"Using exchange: {eid}")
-                break
-        except Exception:
-            continue
-    else:
-        print("All exchanges failed. Try BTC/USD for Kraken, or use --csv / --demo.")
-        sys.exit(1)
-
-    df = pd.DataFrame(bars, columns=["timestamp", "open", "high", "low", "close", "volume"])
-    df["timestamps"] = pd.to_datetime(df["timestamp"], unit="ms")
-    df["amount"] = df["volume"] * df["close"]
-    df = df[["timestamps", "open", "high", "low", "close", "volume", "amount"]]
-    return df
 
 
-def load_csv(path):
-    """Load OHLCV data from a CSV file.
-
-    Expected columns: timestamps (or date/datetime), open, high, low, close, volume.
-    'amount' is computed as volume * close if missing.
-    """
-    df = pd.read_csv(path)
-
-    ts_col = None
-    for col in ["timestamps", "timestamp", "date", "datetime", "time"]:
-        if col in df.columns:
-            ts_col = col
-            break
-    if ts_col is None:
-        print("CSV must have a timestamps/date/datetime column.")
-        sys.exit(1)
-
-    df["timestamps"] = pd.to_datetime(df[ts_col])
-    for col in ["open", "high", "low", "close"]:
-        if col not in df.columns:
-            print(f"CSV missing required column: {col}")
-            sys.exit(1)
-    if "volume" not in df.columns:
-        df["volume"] = 0.0
-    if "amount" not in df.columns:
-        df["amount"] = df["volume"] * df["close"]
-
-    df = df[["timestamps", "open", "high", "low", "close", "volume", "amount"]]
-    return df
 
 
-def generate_demo_data(n_bars=500):
-    """Generate synthetic BTC-like OHLCV data for demo/testing."""
-    np.random.seed(42)
-    timestamps = pd.date_range(end=datetime.now(), periods=n_bars, freq="1h")
-    close = 60000 + np.cumsum(np.random.randn(n_bars) * 100)
-    high = close + np.abs(np.random.randn(n_bars) * 200)
-    low = close - np.abs(np.random.randn(n_bars) * 200)
-    open_ = close + np.random.randn(n_bars) * 50
-    volume = np.abs(np.random.randn(n_bars) * 1000 + 5000)
-    amount = volume * close
-
-    return pd.DataFrame({
-        "timestamps": timestamps,
-        "open": open_, "high": high, "low": low, "close": close,
-        "volume": volume, "amount": amount,
-    })
 
 
 def generate_signal(current_price, pred_df):
@@ -161,14 +88,6 @@ def print_signal(result, symbol, timeframe, pred_len):
     print("=" * 60 + "\n")
 
 
-def infer_freq(df):
-    """Infer candle frequency from timestamps."""
-    if len(df) < 2:
-        return "1h"
-    delta = df["timestamps"].iloc[1] - df["timestamps"].iloc[0]
-    seconds = int(delta.total_seconds())
-    freq_map = {60: "1min", 300: "5min", 900: "15min", 3600: "1h", 14400: "4h", 86400: "1D"}
-    return freq_map.get(seconds, f"{seconds}s")
 
 
 def main():
@@ -181,6 +100,7 @@ def main():
     parser.add_argument("--forecast", type=int, default=24, help="Bars ahead to forecast")
     parser.add_argument("--samples", type=int, default=3, help="Forecast samples to average (more = smoother)")
     parser.add_argument("--model", default="NeoQuasar/Kronos-small", help="HuggingFace model name")
+    parser.add_argument("--exchange", default=None, help="Force an exchange (binance, bitstamp, bitfinex, kraken)")
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature")
     args = parser.parse_args()
 
@@ -202,7 +122,7 @@ def main():
     else:
         print(f"Fetching {args.symbol} {args.timeframe} data...")
         try:
-            df = fetch_ohlcv(args.symbol, args.timeframe, limit=args.lookback + 50)
+            df = fetch_ohlcv(args.symbol, args.timeframe, limit=args.lookback + 50, exchange_id=args.exchange)
         except Exception as e:
             print(f"Failed to fetch live data: {e}")
             print("\nOptions:")

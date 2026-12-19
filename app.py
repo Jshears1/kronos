@@ -10,6 +10,12 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, ".")
 from model import Kronos, KronosTokenizer, KronosPredictor
+from market_data import fetch_ohlcv, generate_demo_data, infer_freq, get_signal
+from backtest import trade_pnl_pct
+
+
+def fetch_live_data(symbol, timeframe, limit):
+    return fetch_ohlcv(symbol, timeframe, limit=limit, verbose=False)
 
 
 @st.cache_resource
@@ -21,51 +27,10 @@ def load_model(model_name):
     return predictor
 
 
-def fetch_live_data(symbol, timeframe, limit):
-    """Fetch OHLCV via ccxt with automatic exchange fallback for US users."""
-    import ccxt
-    for eid in ["kraken", "kucoin", "binanceus", "binance", "coinbasepro"]:
-        try:
-            ex_class = getattr(ccxt, eid, None)
-            if ex_class is None:
-                continue
-            exchange = ex_class({"enableRateLimit": True})
-            bars = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-            if bars:
-                break
-        except Exception:
-            continue
-    else:
-        raise RuntimeError("All exchanges failed. Try BTC/USD for Kraken, or use CSV/Demo mode.")
-    df = pd.DataFrame(bars, columns=["timestamp", "open", "high", "low", "close", "volume"])
-    df["timestamps"] = pd.to_datetime(df["timestamp"], unit="ms")
-    df["amount"] = df["volume"] * df["close"]
-    return df[["timestamps", "open", "high", "low", "close", "volume", "amount"]]
 
 
-def generate_demo_data(n_bars=800):
-    """Synthetic BTC-like data for testing."""
-    np.random.seed(42)
-    timestamps = pd.date_range(end=datetime.now(), periods=n_bars, freq="1h")
-    close = 60000 + np.cumsum(np.random.randn(n_bars) * 100)
-    high = close + np.abs(np.random.randn(n_bars) * 200)
-    low = close - np.abs(np.random.randn(n_bars) * 200)
-    open_ = close + np.random.randn(n_bars) * 50
-    volume = np.abs(np.random.randn(n_bars) * 1000 + 5000)
-    amount = volume * close
-    return pd.DataFrame({
-        "timestamps": timestamps,
-        "open": open_, "high": high, "low": low, "close": close,
-        "volume": volume, "amount": amount,
-    })
 
 
-def infer_freq(df):
-    if len(df) < 2:
-        return "1h"
-    delta = df["timestamps"].iloc[1] - df["timestamps"].iloc[0]
-    seconds = int(delta.total_seconds())
-    return {60: "1min", 300: "5min", 900: "15min", 3600: "1h", 14400: "4h", 86400: "1D"}.get(seconds, f"{seconds}s")
 
 
 def run_forecast(predictor, df, lookback, forecast, samples, temperature):
@@ -98,17 +63,9 @@ def run_forecast(predictor, df, lookback, forecast, samples, temperature):
     return pred_df
 
 
-def get_signal(current_price, pred_df, threshold=0.5):
-    avg_pred = pred_df["close"].mean()
-    pct = (avg_pred - current_price) / current_price * 100
-    if pct > threshold:
-        return "BUY", pct
-    elif pct < -threshold:
-        return "SELL", pct
-    return "HOLD", pct
 
 
-def run_backtest(predictor, df, lookback, forecast, step, capital, threshold, samples):
+def run_backtest(predictor, df, lookback, forecast, step, capital, threshold, samples, cost_pct=0.0):
     """Walk-forward backtest returning trades and equity curve."""
     freq = infer_freq(df)
     n = len(df)
@@ -155,7 +112,7 @@ def run_backtest(predictor, df, lookback, forecast, step, capital, threshold, sa
         if signal == "BUY" and position is None:
             position = {"entry_price": current_price, "entry_idx": i, "entry_time": current_time}
         elif signal == "SELL" and position is not None:
-            pnl_pct = (current_price - position["entry_price"]) / position["entry_price"] * 100
+            pnl_pct = trade_pnl_pct(position["entry_price"], current_price, cost_pct)
             pnl_dollar = cash * (pnl_pct / 100)
             cash += pnl_dollar
             trades.append({
@@ -173,7 +130,7 @@ def run_backtest(predictor, df, lookback, forecast, step, capital, threshold, sa
 
     if position is not None:
         exit_price = df["close"].iloc[-1]
-        pnl_pct = (exit_price - position["entry_price"]) / position["entry_price"] * 100
+        pnl_pct = trade_pnl_pct(position["entry_price"], exit_price, cost_pct)
         pnl_dollar = cash * (pnl_pct / 100)
         cash += pnl_dollar
         trades.append({
@@ -221,6 +178,9 @@ with st.sidebar:
     samples = st.slider("Samples (smoothness)", 1, 10, 3)
     temperature = st.slider("Temperature", 0.5, 2.0, 1.0, 0.1)
     threshold = st.slider("Signal threshold (%)", 0.1, 2.0, 0.5, 0.1)
+    fee_bps = st.number_input("Fee per side (bps)", 0.0, 100.0, 10.0, 1.0)
+    slippage_bps = st.number_input("Slippage per side (bps)", 0.0, 100.0, 5.0, 1.0)
+    cost_pct = (fee_bps + slippage_bps) / 100
 
 # ── Load model ───────────────────────────────────────────────
 with st.spinner("Loading Kronos model..."):
@@ -323,14 +283,14 @@ with tab_backtest:
     if st.button("Run Backtest", type="primary", use_container_width=True):
         with st.spinner("Running walk-forward backtest... (this takes a while)"):
             trades, equity_df, final_capital = run_backtest(
-                predictor, df, lookback, forecast, bt_step, bt_capital, threshold, samples=1,
+                predictor, df, lookback, forecast, bt_step, bt_capital, threshold, samples=1, cost_pct=cost_pct,
             )
 
         # Metrics
         total_return = (final_capital - bt_capital) / bt_capital * 100
         start_price = df["close"].iloc[lookback]
         end_price = df["close"].iloc[-1]
-        bnh_return = (end_price - start_price) / start_price * 100
+        bnh_return = trade_pnl_pct(start_price, end_price, cost_pct)
 
         col1, col2, col3, col4 = st.columns(4)
         with col1:
