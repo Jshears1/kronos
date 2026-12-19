@@ -16,6 +16,35 @@ pip install -r requirements.txt
 python test_kronos.py
 ```
 
+## Dashboard
+
+```bash
+./run_dashboard.sh   # Streamlit at http://localhost:8501
+```
+
+## Long history for validation
+
+Kraken only serves the latest 720 candles. Download a longer history from Coinbase,
+optionally resampled to 4h, then validate on that file:
+
+```bash
+python data.py --exchange coinbase --symbol BTC/USD --timeframe 1h --since 2023-01-01 --resample 4h -o btc_4h.csv
+python validate.py --csv btc_4h.csv --seed 0
+```
+
+The validation report compares forecast error against naive persistence ("price stays
+flat"). If skill vs naive is not positive, the forecasts carry no edge over doing nothing.
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest tests/
+```
+
+`tests/test_no_lookahead.py` checks that a forecast at bar t uses only bars before t,
+using a tiny offline model, so it runs in seconds with no download.
+
 ## Models
 
 Models are downloaded automatically from HuggingFace on first run:

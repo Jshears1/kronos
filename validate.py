@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, ".")
 from model import Kronos, KronosTokenizer, KronosPredictor
+from forecast import forecast_at
 
 
 def fetch_real_data(symbol="BTC/USDT", timeframe="1h", total_bars=2000, exchange_id=None):
@@ -45,7 +46,7 @@ def fetch_real_data(symbol="BTC/USDT", timeframe="1h", total_bars=2000, exchange
     if exchange_id:
         exchange_list = [exchange_id]
     else:
-        exchange_list = ["kraken", "kucoin", "binanceus", "binance", "coinbasepro"]
+        exchange_list = ["kraken", "kucoin", "binanceus", "binance", "coinbase"]
 
     exchange = None
     for eid in exchange_list:
@@ -163,9 +164,12 @@ def get_signal(current_price, pred_df, threshold=0.5):
     return "HOLD", pct
 
 
-def run_oos_backtest(df, predictor, lookback, forecast, step, capital, threshold, samples, verbose=False):
-    """Walk-forward backtest. Returns trades, equity curve, final capital."""
-    freq = infer_freq(df)
+def run_oos_backtest(df, predictor, lookback, forecast, step, capital, threshold, samples, verbose=False, seed=0):
+    """Walk-forward backtest. Returns trades, equity curve, final capital.
+
+    Each forecast goes through forecast_at, which sees only bars before i
+    (tests/test_no_lookahead.py checks this) and is seeded so runs repeat exactly.
+    """
     n = len(df)
     max_start = n - forecast
 
@@ -179,25 +183,12 @@ def run_oos_backtest(df, predictor, lookback, forecast, step, capital, threshold
     i = lookback
     while i < max_start:
         total_steps += 1
-        window = df.iloc[i - lookback:i].reset_index(drop=True)
-
-        x_df = window[["open", "high", "low", "close", "volume", "amount"]]
-        x_timestamp = window["timestamps"]
-        last_ts = window["timestamps"].iloc[-1]
-        y_timestamp = pd.Series(pd.date_range(
-            start=last_ts + pd.Timedelta(freq),
-            periods=forecast,
-            freq=freq,
-        ))
-
+        window = df.iloc[i - lookback:i]
         current_price = window["close"].iloc[-1]
         current_time = window["timestamps"].iloc[-1]
 
         try:
-            pred_df = predictor.predict(
-                df=x_df, x_timestamp=x_timestamp, y_timestamp=y_timestamp,
-                pred_len=forecast, T=1.0, top_p=0.9, sample_count=samples, verbose=False,
-            )
+            pred_df = forecast_at(predictor, df, i, lookback, forecast, samples=samples, seed=seed + i)
             signal, pct_pred = get_signal(current_price, pred_df, threshold)
         except Exception as e:
             if verbose:
@@ -329,8 +320,13 @@ def signal_accuracy(signals_log):
     total_directional = len(buy_signals) + len(sell_signals)
     directional_correct = buy_correct + sell_correct
 
-    # Mean absolute error of predictions
+    # Mean absolute error of predictions, vs. naive persistence (predict 0% change).
+    # Price series are close to random walks, so persistence is the bar to beat.
     pred_errors = [abs(s["pred_pct"] - s["actual_pct"]) for s in signals_log]
+    naive_errors = [abs(s["actual_pct"]) for s in signals_log]
+    mse_model = np.mean([e ** 2 for e in pred_errors])
+    mse_naive = np.mean([e ** 2 for e in naive_errors])
+    beat_naive = sum(1 for p, nv in zip(pred_errors, naive_errors) if p < nv)
 
     return {
         "total_signals": len(signals_log),
@@ -341,6 +337,9 @@ def signal_accuracy(signals_log):
         "sell_accuracy": (sell_correct / len(sell_signals) * 100) if sell_signals else 0,
         "directional_accuracy": (directional_correct / total_directional * 100) if total_directional else 0,
         "mean_pred_error": np.mean(pred_errors),
+        "mean_naive_error": np.mean(naive_errors),
+        "skill_vs_naive": (1 - mse_model / mse_naive) * 100 if mse_naive > 0 else float("nan"),
+        "beat_naive": beat_naive,
     }
 
 
@@ -363,6 +362,9 @@ def print_validation_report(m, sig, trades, initial_capital, final_capital, tota
     print(f"  {'HOLD signals:':<25} {sig.get('hold_signals', 0)}")
     print(f"  {'Directional accuracy:':<25} {sig.get('directional_accuracy', 0):.1f}%")
     print(f"  {'Mean prediction error:':<25} {sig.get('mean_pred_error', 0):.2f}%")
+    print(f"  {'Naive (no change) error:':<25} {sig.get('mean_naive_error', 0):.2f}%")
+    print(f"  {'Skill vs naive:':<25} {sig.get('skill_vs_naive', 0):+.1f}%  (positive = beats persistence)")
+    print(f"  {'Beat naive on:':<25} {sig.get('beat_naive', 0)}/{sig.get('total_signals', 0)} steps")
 
     print(f"\n  TRADING PERFORMANCE")
     print(f"  {'Trades executed:':<25} {m['num_trades']}")
@@ -397,6 +399,8 @@ def print_validation_report(m, sig, trades, initial_capital, final_capital, tota
         red_flags.append(f"{sig['directional_accuracy']:.0f}% directional accuracy exceeds what most quant funds achieve")
     if m['num_trades'] > 0 and m['max_drawdown'] == 0:
         red_flags.append("Zero drawdown - unrealistic, check for look-ahead bias")
+    if sig and sig.get('skill_vs_naive', 0) <= 0:
+        red_flags.append("Forecasts are no more accurate than assuming price stays flat (skill vs naive <= 0)")
     if sig.get('hold_signals', 0) > sig.get('total_signals', 1) * 0.9:
         red_flags.append("Model is HOLDing >90% of the time - threshold may be too high")
 
@@ -431,7 +435,7 @@ def print_validation_report(m, sig, trades, initial_capital, final_capital, tota
     print("=" * 70 + "\n")
 
 
-def run_threshold_sweep(df_test, predictor, lookback, forecast, step, capital, samples):
+def run_threshold_sweep(df_test, predictor, lookback, forecast, step, capital, samples, seed=0):
     """Test multiple thresholds to check if results are robust or fragile."""
     thresholds = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
     print("\n" + "=" * 70)
@@ -442,7 +446,7 @@ def run_threshold_sweep(df_test, predictor, lookback, forecast, step, capital, s
 
     for thresh in thresholds:
         trades, equity, final_cap, steps, _ = run_oos_backtest(
-            df_test, predictor, lookback, forecast, step, capital, thresh, samples
+            df_test, predictor, lookback, forecast, step, capital, thresh, samples, seed=seed
         )
         m = compute_metrics(trades, equity, capital, final_cap, df_test, lookback)
         alpha = m['total_return'] - m['buy_hold_return']
@@ -467,7 +471,8 @@ def main():
     parser.add_argument("--threshold", type=float, default=0.5, help="Signal threshold (%%)")
     parser.add_argument("--samples", type=int, default=1, help="Forecast samples per step")
     parser.add_argument("--model", default="NeoQuasar/Kronos-small", help="Model name")
-    parser.add_argument("--exchange", default=None, help="Exchange ID (kraken, kucoin, binanceus, coinbasepro)")
+    parser.add_argument("--exchange", default=None, help="Exchange ID (kraken, kucoin, binanceus, coinbase)")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed; same seed + data = same results")
     parser.add_argument("--save-data", action="store_true", help="Save fetched data to CSV")
     parser.add_argument("--sweep", action="store_true", help="Run threshold sweep")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each signal")
@@ -524,7 +529,7 @@ def main():
     print("Running out-of-sample backtest...")
     trades, equity, final_capital, total_steps, signals_log = run_oos_backtest(
         df_test, predictor, args.lookback, args.forecast, args.step,
-        args.capital, args.threshold, args.samples, args.verbose,
+        args.capital, args.threshold, args.samples, args.verbose, seed=args.seed,
     )
 
     # Compute and display results
@@ -547,7 +552,7 @@ def main():
 
     # Threshold sweep
     if args.sweep:
-        run_threshold_sweep(df_test, predictor, args.lookback, args.forecast, args.step, args.capital, args.samples)
+        run_threshold_sweep(df_test, predictor, args.lookback, args.forecast, args.step, args.capital, args.samples, seed=args.seed)
 
 
 if __name__ == "__main__":
